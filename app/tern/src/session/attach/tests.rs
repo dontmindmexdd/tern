@@ -1779,6 +1779,22 @@ fn a_silent_host_does_not_hold_a_launch_up() {
 	assert!(s.host_spaces(host).is_empty());
 }
 
+/// Choosing this machine ends a launch's wait for the remote session shown
+/// last: a session opens here at once, and the host joins behind it.
+#[cfg(desktop)]
+#[test]
+fn choosing_this_machine_ends_a_launch_s_wait() {
+	use crate::session::tests::heard_windows;
+	let (mut s, host, client) = waiting_for_desk();
+	s.visit_host(LOCAL);
+	assert!(s.attached.remote_first.is_none());
+	assert_eq!(sessions_here(&s), 1);
+	client.hear(heard_windows(&[]));
+	s.poll();
+	assert_eq!(s.host_spaces(host).len(), 1);
+	assert_eq!(s.current_host(), LOCAL);
+}
+
 /// The picker of a host lost meanwhile still opens the session it offers.
 #[cfg(desktop)]
 #[test]

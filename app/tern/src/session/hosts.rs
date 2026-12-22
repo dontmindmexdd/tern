@@ -73,7 +73,7 @@ const CLOSE_RETRY_MOST: Duration = Duration::from_secs(30);
 
 /// How long going to a host waits for its answer: one that comes later no
 /// longer takes the user anywhere.
-#[cfg(native)]
+#[cfg(desktop)]
 const VISIT_WAIT: Duration = Duration::from_mins(1);
 
 /// The host the window waits for, with no session of it here: the user went
@@ -329,8 +329,12 @@ pub struct Host {
 	/// The space shown last on it (for switching back to the host).
 	pub(super) space:  Option<u64>,
 	/// Show its sessions once attached (added from the palette, or the
-	/// host the window showed before a relaunch).
+	/// host the window showed before a relaunch), unless the user goes
+	/// elsewhere first ([`Session::leave_visit`]).
 	pub(super) show:   Option<Show>,
+	/// Added here, and the hosts file remembers it once it attaches.
+	#[cfg(native)]
+	pub(super) added:  bool,
 	/// Where its first session opens when its daemon kept nothing (a
 	/// kicked-off project, or a host a plugin added); ends with the attach.
 	pub(super) start:  Option<Start>,
@@ -683,6 +687,8 @@ impl Host {
 			ids: HostIds::new(next),
 			space: None,
 			show: None,
+			#[cfg(native)]
+			added: false,
 			start: None,
 			git: None,
 			#[cfg(native)]
@@ -1250,11 +1256,13 @@ impl Session {
 		}
 	}
 
-	/// Whether a connected host is still to say what its windows run
-	/// ([`Self::poll_choosing`]); one whose link is down cannot.
+	/// Whether the host the user went to is connected and still to say what
+	/// its windows run ([`Self::poll_choosing`]); one whose link is down
+	/// cannot.
 	#[cfg(native)]
 	pub fn awaits_host_windows(&self) -> bool {
-		self.hosts.iter().any(|h| {
+		let host = self.attached.visit.and_then(|v| self.host(v.host));
+		host.is_some_and(|h| {
 			h.link.state == HostState::Connected
 				&& h.choice.as_ref().is_some_and(|c| c.listening.is_some())
 		})
@@ -1271,7 +1279,12 @@ impl Session {
 			return;
 		}
 		#[cfg(native)]
-		self.leave_visit();
+		{
+			self.leave_visit();
+			if id == LOCAL {
+				self.settle_launch_wait();
+			}
+		}
 		self.switch_host(id);
 	}
 
@@ -1279,7 +1292,7 @@ impl Session {
 	/// run; false when it never will (its daemon is too old).
 	#[cfg(desktop)]
 	fn await_host(&mut self, id: HostId) -> bool {
-		// Asked already: the question waits for the palette to close.
+		// Asked already: the question waits until nothing else has the keys.
 		if self
 			.out
 			.window_choice
@@ -1311,11 +1324,38 @@ impl Session {
 	}
 
 	/// The user goes elsewhere: the host they went to before is neither
-	/// waited for nor asked about any more.
+	/// waited for nor asked about any more, and one that has yet to attach
+	/// joins behind what they look at. On a phone it still shows itself: a
+	/// tap on one that failed counts on that (`view::hosts::pick`).
 	#[cfg(native)]
 	fn leave_visit(&mut self) {
 		self.attached.visit = None;
 		self.out.window_choice = None;
+		#[cfg(desktop)]
+		{
+			for host in &mut self.hosts {
+				host.show = None;
+			}
+			self.attached.set_out = self.space;
+		}
+	}
+
+	/// Whether the window shows another session than when the user set out,
+	/// with that one still here. A script's quick trip there and back is no
+	/// way elsewhere, nor is the end of the session they were in.
+	#[cfg(desktop)]
+	fn went_elsewhere(&self) -> bool {
+		let from = self.attached.set_out;
+		from != self.space && self.space_of(from).is_some()
+	}
+
+	/// Ends the wait for a host once the user went elsewhere.
+	#[cfg(desktop)]
+	pub fn settle_visit(&mut self) {
+		if self.went_elsewhere() {
+			self.leave_visit();
+		}
+		self.attached.set_out = self.space;
 	}
 
 	/// Whether the window waits for host `id`.
@@ -1324,21 +1364,18 @@ impl Session {
 		self.attached.visit.is_some_and(|v| v.host == id)
 	}
 
-	/// Ends the wait for host `id`, which answered: whether it did in time.
+	/// Ends the wait for host `id`, which answered: whether there was one
+	/// (the poll ends one past its minute first, [`Self::end_visit`]).
 	#[cfg(native)]
 	pub(super) fn take_visit(&mut self, id: HostId) -> bool {
-		self
-			.attached
-			.visit
-			.take_if(|v| v.host == id)
-			.is_some_and(|v| v.since.elapsed() <= VISIT_WAIT)
+		self.attached.visit.take_if(|v| v.host == id).is_some()
 	}
 
-	/// The host the window waits for and since when, unless it failed or its
-	/// key waits for the user.
+	/// The host the window waits for and since when, unless it failed, its
+	/// key waits for the user or they went elsewhere.
 	#[cfg(desktop)]
 	fn visited(&self) -> Option<(&Host, Instant)> {
-		let Visit { host, since } = self.attached.visit?;
+		let Visit { host, since } = self.attached.visit.filter(|_| !self.went_elsewhere())?;
 		let host = self
 			.host(host)
 			.filter(|h| !matches!(h.link.state, HostState::Verify(_) | HostState::Failed(_)))?;
@@ -1915,9 +1952,14 @@ impl Session {
 		let id = (1..=HostId::MAX)
 			.find(|slot| self.host(*slot).is_none())
 			.ok_or_else(|| stencil_i18n::tr!("cli.session_hosts.too_many_hosts").into_owned())?;
-		// The user goes there.
+		let mut show = show;
 		if show == Some(Show::Saved) {
+			// The user goes there.
 			self.leave_visit();
+		} else if self.attached.visit.is_some() || self.hosts.iter().any(|h| h.show.is_some()) {
+			// They are on their way to another (`tern remote attach` started this
+			// Tern): the one a launch shows again joins behind it.
+			show = None;
 		}
 		self.hosts.push(Host {
 			id,
@@ -1930,6 +1972,7 @@ impl Session {
 			ids: HostIds::new(1),
 			space: None,
 			show,
+			added: show == Some(Show::Saved),
 			start: None,
 			git: None,
 			spec: Some(spec),
@@ -2713,7 +2756,9 @@ impl Session {
 					if let Some(moved) = client.moved_to() {
 						self.host_moved(host, moved);
 					}
-					let first = self.host(host).is_some_and(|h| h.show == Some(Show::Saved));
+					let first = self
+						.host_mut(host)
+						.is_some_and(|h| std::mem::take(&mut h.added));
 					// A name it came with (a shared host's) is saved with it.
 					let named = self
 						.host(host)

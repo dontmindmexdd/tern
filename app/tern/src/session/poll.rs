@@ -42,8 +42,15 @@ impl Session {
 	/// for and notices exits; says what changed.
 	pub fn poll(&mut self) -> Polled {
 		let _span = tracing::trace_span!("session_poll", panes = self.panes.len()).entered();
-		// Read first: a layout that came before a host's list is in by the time
-		// the list counts.
+		// First: who went elsewhere waits for no host any more, and what comes
+		// in after a host's minute is no answer.
+		#[cfg(desktop)]
+		let gave_up = {
+			self.settle_visit();
+			self.end_visit()
+		};
+		// Read before the updates: a layout that came before a host's list is
+		// in by the time the list counts.
 		#[cfg(native)]
 		let listed = self.listed_windows();
 		#[cfg(native)]
@@ -55,7 +62,7 @@ impl Session {
 		#[cfg(wasm)]
 		let daemon_changed = self.apply_daemon() | self.poll_prompts();
 		#[cfg(desktop)]
-		let daemon_changed = self.end_visit() | daemon_changed;
+		let daemon_changed = gave_up | daemon_changed;
 		// A host may drop, or take too long, before it says what the launch
 		// waits for.
 		#[cfg(native)]

@@ -413,6 +413,10 @@ impl Reaction for Picker {
 
 	fn react(app: &mut Tern, _: NodeId, _: &(), _: Change) {
 		sync_style(app);
+		#[cfg(native)]
+		if app.session.out.window_choice_waits() {
+			super::defer(&mut app.ui, ask_host_window);
+		}
 	}
 }
 
@@ -828,28 +832,22 @@ fn show_host_windows(app: &mut Tern, host: HostId, windows: HostWindows) {
 	let name = app.session.host(host).map_or_default(|h| h.name.clone());
 	let label = tr!("stage.picker.windows_of", name = AsRef::<str>::as_ref(&name));
 	let placeholder = tr!("stage.picker.show_the_host_s_window");
-	let pick = if windows.ask {
-		tr!("stage.picker.hint_attach")
-	} else {
-		Cow::Borrowed("show")
-	};
 	open(app, Mode::HostWindows(host), Icon::Monitor, &label, &placeholder);
 	app.picker.walking = windows.summary.is_none();
 	app.picker.windows = Some(windows);
-	legend(app, &[
-		(&["↑", "↓"], &tr!("stage.picker.hint_choose")),
-		(&["↵"], &pick),
-		(&["esc"], &tr!("stage.picker.hint_cancel")),
-	]);
+	legend(app, &[]);
 	render(app);
 }
 
 /// Asks which window of a host to show before a session starts there
 /// ([`Outbox::take_window_choice`](crate::session::Outbox::take_window_choice)),
-/// once no picker or palette is open.
+/// once nothing else has the keys: until then every presentation tries again
+/// ([`Picker::react`]).
 #[cfg(native)]
 pub(super) fn ask_host_window(app: &mut Tern) {
-	if is_open(app) || super::palette::is_open(app) {
+	#[cfg(desktop)]
+	app.session.settle_visit();
+	if app.ui.layer_owns_keys() || super::stage::overlay_holds_keys(app) {
 		return;
 	}
 	if let Some(WindowChoice { host, feed, summary }) = app.session.out.take_window_choice()
@@ -857,6 +855,7 @@ pub(super) fn ask_host_window(app: &mut Tern) {
 		&& app.session.host_spaces(host).is_empty()
 	{
 		show_host_windows(app, host, HostWindows { feed, summary: Some(summary), ask: true });
+		app.render_heard();
 	}
 }
 
@@ -1076,11 +1075,11 @@ fn open(app: &mut Tern, mode: Mode, icon: Icon, label: &str, placeholder: &str) 
 	app.ui.focus(input);
 }
 
-/// Fills the key legend.
+/// Fills the key legend; without `keys` none shows.
 fn legend(app: &mut Tern, keys: &[(&[&str], &str)]) {
 	let ui = &mut app.ui;
 	ui!(retain ui, app.picker.card =>
-		<div class="ck-foot">
+		<div class="ck-foot" hidden={keys.is_empty()}>
 			for &(caps, what) in keys.iter(), key = stencil_hash::hash(caps) {
 				<span>
 					for &cap in caps.iter(), key = stencil_hash::hash(cap) {
@@ -1132,11 +1131,6 @@ fn dismiss(app: &mut Tern) {
 	{
 		app.picker.windows = None;
 		app.picker.walking = false;
-		// A question that waited for this picker comes once it is gone
-		// (deferred: `open` closes one picker to show another).
-		if app.session.out.window_choice_waits() {
-			super::defer(&mut app.ui, ask_host_window);
-		}
 	}
 	stencil_kit::motion::leave(&mut app.ui, root, move |ui| ui.set_attr(root, "hidden", true));
 	app.ui.blur();
@@ -3102,12 +3096,21 @@ mod tests {
 		summary.attached.push(String::from("2"));
 		client.hear(Reply::Attention(summary));
 		app.deliver_services();
+		rest(app);
 	}
 
 	/// How many blocks say that the window waits for a host.
 	#[cfg(desktop)]
 	fn waits(app: &crate::view::Tern) -> usize {
 		app.ui.query_all(".tn-wait-chip").expect("parses").len()
+	}
+
+	/// Runs what the last step queued, and what that queues in turn.
+	#[cfg(desktop)]
+	fn rest(app: &mut crate::view::Tern) {
+		for _ in 0..3 {
+			app.drain_deferred();
+		}
 	}
 
 	/// The labels of the listed rows.
@@ -3133,7 +3136,7 @@ mod tests {
 	#[test]
 	#[cfg(desktop)]
 	fn going_to_a_host_with_running_windows_asks_before_starting_a_session() {
-		use crate::{session::hosts::HostId, view::palette};
+		use crate::session::hosts::HostId;
 
 		let sessions = |app: &crate::view::Tern, host: HostId| app.session.host_spaces(host).len();
 		let rows = ["Window 3", "New session on box"];
@@ -3155,16 +3158,64 @@ mod tests {
 		assert!(!super::is_open(&app));
 		assert_eq!(sessions(&app, host), 1);
 		assert_eq!(app.session.current_host(), host);
+	}
 
-		// The question waits for an open palette.
-		let mut app = self::app();
+	/// The question takes the keys from nothing that has them: it waits for
+	/// the palette, a menu, the find bar, another picker or the dialog that
+	/// adds a host, and comes once Esc closes it.
+	#[test]
+	#[cfg(desktop)]
+	fn a_question_waits_for_what_has_the_keys() {
+		use stencil_ui::{InputEvent, Key, Modifiers};
+
+		use crate::view::{Tern, find, hosts, menus, palette};
+
+		type Opens = fn(&mut Tern);
+		let opens: [(&str, Opens); 5] = [
+			("palette", palette::open),
+			("menu", |app| {
+				menus::open_at(app, 20.0, 20.0, vec![menus::close_item()]);
+			}),
+			("find bar", find::open),
+			("picker", super::open_move),
+			("dialog", |app| hosts::open_dialog(app, "")),
+		];
+		for (what, open) in opens {
+			let mut app = app();
+			let (_, client) = back(&mut app, "box");
+			app.render();
+			open(&mut app);
+			rest(&mut app);
+			let keys = app.ui.focused();
+			assert!(keys.is_some(), "{what}");
+			tell(&mut app, &client);
+			assert_eq!(app.ui.focused(), keys, "the {what} keeps the keys");
+			app.ui.handle_input(InputEvent::KeyDown {
+				key:      Key::Escape,
+				mods:     Modifiers::default(),
+				repeat:   false,
+				physical: Default::default(),
+			});
+			app.ui.dispatch_pending();
+			rest(&mut app);
+			assert!(super::is_open(&app), "{what}");
+			assert_eq!(listed(&app), ["Window 3", "New session on box"], "{what}");
+		}
+	}
+
+	/// The question names no keys, those of the picker open before it
+	/// included.
+	#[test]
+	#[cfg(desktop)]
+	fn a_question_names_no_keys() {
+		let mut app = app();
 		let (_, client) = back(&mut app, "box");
-		palette::open(&mut app);
+		super::open_move(&mut app);
+		super::cancel(&mut app);
 		tell(&mut app, &client);
-		assert!(!super::is_open(&app), "the palette stays");
-		palette::close(&mut app);
-		app.drain_deferred();
-		assert_eq!(listed(&app), rows);
+		assert!(super::is_open(&app));
+		let legend = app.ui.query_all("#pick .ck-foot:not([hidden])");
+		assert!(legend.expect("parses").is_empty());
 	}
 
 	/// A question that waits for the palette goes when the user goes to
@@ -3180,10 +3231,28 @@ mod tests {
 		tell(&mut app, &on_box);
 		let (_, on_desk) = back(&mut app, "desk");
 		palette::close(&mut app);
-		app.drain_deferred();
+		rest(&mut app);
 		assert!(!super::is_open(&app), "box asks no more");
 		tell(&mut app, &on_desk);
 		assert_eq!(listed(&app), ["Window 3", "New session on desk"]);
+	}
+
+	/// Nor does it ask once the user went to another session from there.
+	#[test]
+	#[cfg(desktop)]
+	fn a_question_goes_when_the_user_goes_to_another_session() {
+		use crate::view::palette;
+
+		let mut app = app();
+		let first = app.session.space;
+		app.session.new_space(None);
+		let (_, client) = back(&mut app, "box");
+		palette::open(&mut app);
+		tell(&mut app, &client);
+		app.session.switch_space(first);
+		palette::close(&mut app);
+		rest(&mut app);
+		assert!(!super::is_open(&app));
 	}
 
 	/// Going to a host whose question waits for the palette, as its row there
@@ -3199,11 +3268,11 @@ mod tests {
 		tell(&mut app, &client);
 		app.session.visit_host(host);
 		palette::close(&mut app);
-		app.drain_deferred();
+		rest(&mut app);
 		assert!(super::is_open(&app));
 		tell(&mut app, &client);
 		super::cancel(&mut app);
-		app.drain_deferred();
+		rest(&mut app);
 		assert!(!super::is_open(&app), "esc closed it");
 	}
 

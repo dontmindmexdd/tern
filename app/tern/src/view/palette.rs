@@ -984,9 +984,6 @@ pub fn mount(app: &mut Tern) {
 			crate::view::defer(doc, |app| {
 				stop_search(app);
 				stop_workspace_symbols(app);
-				// A host window question that waited for the palette.
-				#[cfg(native)]
-				super::picker::ask_host_window(app);
 			});
 		})
 		.on_dismiss(|doc| {

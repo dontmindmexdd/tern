@@ -346,6 +346,11 @@ pub(super) struct Attached {
 	/// ([`Session::visit_host`]).
 	#[cfg(native)]
 	pub(super) visit:        Option<hosts::Visit>,
+	/// The session shown when the user set out for a host, or at the last
+	/// poll: with another one shown, they went elsewhere since
+	/// ([`Session::settle_visit`]).
+	#[cfg(desktop)]
+	pub(super) set_out:      u64,
 }
 
 /// The remote session a window waits for before this machine gets a
@@ -1251,6 +1256,11 @@ impl Session {
 		{
 			self.restore_hosts(restore);
 		}
+		// The sessions kept here took the launch's place: the user went nowhere.
+		#[cfg(desktop)]
+		{
+			self.attached.set_out = self.space;
+		}
 		self.start_waiting();
 		self.settle_remote_first();
 	}
@@ -1683,9 +1693,8 @@ impl Session {
 					listening: Some(Listening { feed, first: true }),
 				});
 			}
-			// One reconnecting behind a launch must not interrupt, nor the one
-			// a launch shows again a user who went to another since.
-			if matches!(mode, Adopt::Show(_)) && self.attached.visit.is_none() {
+			// One reconnecting behind a launch must not interrupt.
+			if matches!(mode, Adopt::Show(_)) {
 				self.attached.visit = Some(hosts::Visit { host, since: Instant::now() });
 			}
 			self.watch(host);
@@ -1816,7 +1825,8 @@ impl Session {
 	}
 
 	/// A launch asked for a tab here while the window waited for the remote
-	/// session it showed last: the wait ends, and this machine's panes start.
+	/// session it showed last, or the user chose this machine: the wait
+	/// ends, and this machine's panes start.
 	#[cfg(native)]
 	pub(super) fn settle_launch_wait(&mut self) {
 		if self.attached.remote_first.is_some() {

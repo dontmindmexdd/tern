@@ -560,8 +560,8 @@ fn holding(app: &Tern) -> bool {
 	app.session.holds_in_force()
 }
 
-/// Whether no host is still to say what its windows run: one switched to
-/// shows its session or the question by then.
+/// Whether the host switched to shows its session or the question by now,
+/// as it said what its windows run, or cannot.
 fn listed(app: &Tern) -> bool {
 	!app.session.awaits_host_windows()
 }
