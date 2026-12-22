@@ -15,7 +15,7 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
-- Going to a remote host no longer leaves an empty session there: Tern asks which of its running windows to show
+- Going to a remote host no longer leaves an empty session there: Tern asks which of its running windows to show, and says when it is still connecting
 
 ## 1.0.2
 

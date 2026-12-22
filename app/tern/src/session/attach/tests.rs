@@ -1759,6 +1759,26 @@ fn a_launch_does_not_wait_for_a_host_that_went_before_listing_its_windows() {
 	}
 }
 
+/// Nor does one that stays connected without a word: the launch waits no
+/// longer for it than for a host the user goes to.
+#[cfg(desktop)]
+#[test]
+fn a_silent_host_does_not_hold_a_launch_up() {
+	use crate::session::tests::visited_ago;
+	let (mut s, host, client) = waiting_for_desk();
+	s.poll();
+	assert!(s.attached.remote_first.is_some(), "still in time");
+	visited_ago(&mut s, std::time::Duration::from_secs(120));
+	s.poll();
+	assert!(s.attached.remote_first.is_none());
+	assert_eq!(sessions_here(&s), 1);
+	// What it says later interrupts nobody.
+	client.hear(crate::session::tests::heard_windows(&["3"]));
+	s.poll();
+	assert!(!s.out.window_choice_waits());
+	assert!(s.host_spaces(host).is_empty());
+}
+
 /// The picker of a host lost meanwhile still opens the session it offers.
 #[cfg(desktop)]
 #[test]

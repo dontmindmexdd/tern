@@ -2515,4 +2515,59 @@ mod tests {
 			"named once sessions span: {text}"
 		);
 	}
+
+	#[cfg(desktop)]
+	fn app() -> Tern {
+		Tern::new(crate::session::Session::new(
+			crate::settings::Settings::default(),
+			std::env::temp_dir(),
+			true,
+		))
+	}
+
+	/// What the labels on the blocks in sight say.
+	#[cfg(desktop)]
+	fn labels(app: &mut Tern) -> Vec<String> {
+		app.render();
+		let labels = app.ui.query_all(".tn-wait-chip").expect("parses");
+		labels.iter().map(|&l| app.ui.text_content(l)).collect()
+	}
+
+	/// Switching to a host that isn't connected starts nothing there, and the
+	/// block in sight says what the window waits for, until the user goes
+	/// elsewhere.
+	#[test]
+	#[cfg(desktop)]
+	fn switching_to_an_unconnected_host_says_so() {
+		let mut app = app();
+		let host = app.session.stage_host("me@desk").expect("a host");
+		pick(&mut app, host);
+		assert!(app.session.host_spaces(host).is_empty());
+		assert_eq!(labels(&mut app), [tr!("blocks.hosts.connecting_to_name", name = "desk")]);
+		let down = HostState::Reconnecting { attempt: 3, error: String::new() };
+		app.session.set_host_state(host, down);
+		assert_eq!(labels(&mut app), [tr!("stage.stage.reconnecting_to", w_host = "desk")]);
+		pick(&mut app, hosts::LOCAL);
+		assert_eq!(labels(&mut app), [""; 0]);
+	}
+
+	/// The label of a host that never answers goes at the end of the wait,
+	/// though nothing else happens in the window by then.
+	#[test]
+	#[cfg(desktop)]
+	fn the_wait_for_a_host_ends_by_itself() {
+		use std::time::Duration;
+		let mut app = app();
+		let host = app.session.stage_host("me@desk").expect("a host");
+		pick(&mut app, host);
+		// The minute is over in 50 ms.
+		crate::session::tests::visited_ago(&mut app.session, Duration::from_millis(59_950));
+		app.poll();
+		std::thread::sleep(Duration::from_millis(100));
+		app.ui.update(1000.0);
+		app.ui.run_callbacks();
+		app.drain_deferred();
+		assert_eq!(labels(&mut app), [""; 0]);
+		assert_eq!(app.ui.query_all(".toast").expect("parses").len(), 1);
+	}
 }

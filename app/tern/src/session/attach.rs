@@ -1784,9 +1784,10 @@ impl Session {
 
 	/// Ends the wait for the remote session the window showed last
 	/// ([`Session::wait_for_remote`]) once its host attached and said what
-	/// its windows run, its link went down, it failed, asks for its key to
-	/// be confirmed or went; nothing while it is on its way, or the remote
-	/// hosts have yet to reconnect.
+	/// its windows run (or kept the window waiting for too long), its link
+	/// went down, it failed, asks for its key to be confirmed or went;
+	/// nothing while it is on its way, or the remote hosts have yet to
+	/// reconnect.
 	#[cfg(native)]
 	pub(super) fn settle_remote_first(&mut self) {
 		let Some(wait) = &self.attached.remote_first else {

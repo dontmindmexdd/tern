@@ -41,8 +41,9 @@ there. When it runs nothing while other windows of the host do, Tern lists
 them before it starts a session: pick one to attach to it (the window
 remembers the choice until you disconnect) or a new session. Esc starts
 nothing. When nothing runs on the host, a session opens. A host that isn't
-connected yet does this once it is. If that takes more than a minute, go
-there again. Phones and tablets open a session at once. From a shell:
+connected yet does this once it is, and a label says so until then. If that
+takes more than a minute, go there again. Phones and tablets open a session
+at once. From a shell:
 
 ```sh
 tern remote windows HOST          # the host's windows and what they run

@@ -903,6 +903,39 @@ fn a_host_that_answers_late_interrupts_nobody() {
 	}
 }
 
+/// The window says so when it stops waiting for a host that did not answer
+/// within the minute.
+#[test]
+#[cfg(desktop)]
+fn a_host_that_does_not_answer_in_time_is_given_up_with_a_word() {
+	let mut s = window();
+	let (host, _client) = down_host(&mut s);
+	s.visit_host(host);
+	s.poll();
+	assert_eq!(s.out.toasts.len(), 0, "still waiting");
+	visited_ago(&mut s, TOO_LONG);
+	s.poll();
+	s.poll();
+	let said: Vec<_> = s.out.toasts.iter().map(|t| t.level).collect();
+	assert_eq!(said, [stencil_kit::ToastLevel::Warning]);
+}
+
+/// The time the user took to compare a host's key is not held against the
+/// connection that follows.
+#[test]
+#[cfg(desktop)]
+fn a_new_attempt_has_a_minute_of_its_own() {
+	let mut s = window();
+	// The attempt really dials, so to a name that never resolves.
+	let host = s.stage_host("me@desk.invalid").expect("a host");
+	s.visit_host(host);
+	s.set_host_state(host, HostState::Verify(String::from("SHA256:key")));
+	visited_ago(&mut s, TOO_LONG);
+	s.connect_host(host, ConnectReason::Explicit);
+	assert!(!s.end_visit());
+	assert_eq!(s.out.toasts.len(), 0);
+}
+
 /// A launch's connection that fails is silent, unless the user went to the
 /// host meanwhile.
 #[test]
@@ -982,6 +1015,57 @@ fn going_elsewhere_ends_the_wait_for_a_host() {
 			assert_ne!(s.current_host(), host, "{went}");
 			assert!(!s.out.window_choice_waits(), "{went}");
 		}
+	}
+}
+
+/// Once a session of the host is here, nobody waits for it: a link that
+/// stalls later is no host that could not be reached.
+#[test]
+#[cfg(desktop)]
+fn a_session_there_ends_the_wait() {
+	let mut s = window();
+	let (host, _client) = down_host(&mut s);
+	s.set_host_state(host, HostState::Connected);
+	// As a plugin does that adds a host the window has.
+	s.visit_host(host);
+	visited_ago(&mut s, TOO_LONG);
+	s.start_at_once(host);
+	s.publish();
+	s.set_host_state(host, HostState::Stalled);
+	s.poll();
+	assert_eq!(s.out.toasts.len(), 0);
+}
+
+/// A host shows nothing until its key is verified: going there says so,
+/// whether that is known by then or turns out as it connects.
+#[test]
+#[cfg(desktop)]
+fn going_to_a_host_says_that_its_key_waits_for_the_user() {
+	for known in [true, false] {
+		let mut s = window();
+		let host = s
+			.register_host(parse("me@desk").expect("an address"), None, None)
+			.expect("a host");
+		let answers = |s: &mut Session| {
+			let result = Err(ConnectError::UnknownHost { fingerprint: String::from("SHA256:key") });
+			s.daemon
+				.attempts
+				.tx
+				.send(Attempt::Finished { host, reason: ConnectReason::Restore, result })
+				.expect("sent");
+			assert!(s.poll_attempts(), "the attempt landed");
+		};
+		if known {
+			answers(&mut s);
+			assert_eq!(s.out.toasts.len(), 0, "a launch says nothing");
+		}
+		s.visit_host(host);
+		if !known {
+			answers(&mut s);
+		}
+		let said: Vec<_> = s.out.toasts.iter().map(|t| t.level).collect();
+		assert_eq!(said, [stencil_kit::ToastLevel::Info], "{known}");
+		assert!(s.host_spaces(host).is_empty(), "{known}");
 	}
 }
 

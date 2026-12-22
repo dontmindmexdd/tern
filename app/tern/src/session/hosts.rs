@@ -1267,6 +1267,7 @@ impl Session {
 	pub fn visit_host(&mut self, id: HostId) {
 		#[cfg(desktop)]
 		if id != LOCAL && self.host_spaces(id).is_empty() && self.await_host(id) {
+			self.note_unverified(id);
 			return;
 		}
 		#[cfg(native)]
@@ -1304,6 +1305,8 @@ impl Session {
 		}
 		self.attached.visit = Some(Visit { host: id, since: Instant::now() });
 		self.touch();
+		// The poll schedules the end of the wait.
+		self.wakes.wake.wake();
 		true
 	}
 
@@ -1329,6 +1332,72 @@ impl Session {
 			.visit
 			.take_if(|v| v.host == id)
 			.is_some_and(|v| v.since.elapsed() <= VISIT_WAIT)
+	}
+
+	/// The host the window waits for and since when, unless it failed or its
+	/// key waits for the user.
+	#[cfg(desktop)]
+	fn visited(&self) -> Option<(&Host, Instant)> {
+		let Visit { host, since } = self.attached.visit?;
+		let host = self
+			.host(host)
+			.filter(|h| !matches!(h.link.state, HostState::Verify(_) | HostState::Failed(_)))?;
+		Some((host, since))
+	}
+
+	/// The host the window waits for: the one the user went to last, until it
+	/// says what its windows run.
+	#[cfg(desktop)]
+	pub fn waits_for(&self) -> Option<&Host> {
+		Some(self.visited()?.0)
+	}
+
+	/// When the window stops waiting for it ([`Self::end_visit`]).
+	#[cfg(desktop)]
+	pub fn visit_deadline(&self) -> Option<Instant> {
+		Some(self.visited()?.1 + VISIT_WAIT)
+	}
+
+	/// Stops waiting for a host that did not answer in time, and says so;
+	/// true when it did.
+	#[cfg(desktop)]
+	pub(super) fn end_visit(&mut self) -> bool {
+		let Some((host, _)) = self
+			.visited()
+			.filter(|(_, since)| since.elapsed() > VISIT_WAIT)
+		else {
+			return false;
+		};
+		let toast = Toast {
+			level: stencil_kit::ToastLevel::Warning,
+			text:  stencil_i18n::tr!(
+				"cli.session_hosts.could_not_connect_to",
+				name = stencil_i18n::Arg::display(&host.name),
+			),
+			sub:   String::new(),
+			pane:  None,
+		};
+		self.attached.visit = None;
+		self.out.toasts.push(toast);
+		true
+	}
+
+	/// Says so when host `id`, which the user went to, shows nothing until
+	/// they verify its key.
+	#[cfg(native)]
+	fn note_unverified(&mut self, id: HostId) {
+		if let Some(host) = self
+			.host(id)
+			.filter(|h| matches!(h.link.state, HostState::Verify(_)))
+		{
+			let toast = Toast {
+				level: stencil_kit::ToastLevel::Info,
+				text:  host.name.clone(),
+				sub:   host.link.state.describe(),
+				pane:  None,
+			};
+			self.out.toasts.push(toast);
+		}
 	}
 
 	/// Creates a session on host `host` named `name` (`None`: a random
@@ -2713,6 +2782,9 @@ impl Session {
 				Err(ConnectError::UnknownHost { fingerprint }) => {
 					if let Some(h) = self.host_mut(host) {
 						h.link.state = HostState::Verify(fingerprint);
+					}
+					if self.visits(host) {
+						self.note_unverified(host);
 					}
 				},
 				Err(error) => {

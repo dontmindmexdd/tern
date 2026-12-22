@@ -3104,6 +3104,12 @@ mod tests {
 		app.deliver_services();
 	}
 
+	/// How many blocks say that the window waits for a host.
+	#[cfg(desktop)]
+	fn waits(app: &crate::view::Tern) -> usize {
+		app.ui.query_all(".tn-wait-chip").expect("parses").len()
+	}
+
 	/// The labels of the listed rows.
 	#[cfg(desktop)]
 	fn listed(app: &crate::view::Tern) -> Vec<String> {
@@ -3134,9 +3140,12 @@ mod tests {
 
 		let mut app = self::app();
 		let (host, client) = back(&mut app, "box");
+		app.render();
 		assert!(!super::is_open(&app), "looking until the host answers");
+		assert_eq!(waits(&app), 1, "a label says so");
 		tell(&mut app, &client);
 		assert_eq!(listed(&app), rows);
+		assert_eq!(waits(&app), 0);
 		super::cancel(&mut app);
 		assert_eq!(sessions(&app, host), 0, "esc starts nothing");
 

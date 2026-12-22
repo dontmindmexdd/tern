@@ -54,7 +54,10 @@ impl Session {
 			| self.poll_prompts();
 		#[cfg(wasm)]
 		let daemon_changed = self.apply_daemon() | self.poll_prompts();
-		// A host's link may drop before it says what the launch waits for.
+		#[cfg(desktop)]
+		let daemon_changed = self.end_visit() | daemon_changed;
+		// A host may drop, or take too long, before it says what the launch
+		// waits for.
 		#[cfg(native)]
 		self.settle_remote_first();
 		self.flush_canvas();
