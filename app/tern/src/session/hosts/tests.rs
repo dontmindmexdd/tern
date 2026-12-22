@@ -1,4 +1,15 @@
+#[cfg(desktop)]
+use parking_lot::Mutex;
+
 use super::*;
+#[cfg(desktop)]
+use crate::{
+	daemon::{
+		client,
+		wire::{self, Reply, Request},
+	},
+	session::tests::{heard_windows, host_welcome, visited_ago},
+};
 
 #[test]
 #[cfg(native)]
@@ -499,4 +510,528 @@ fn host_names_match_ignoring_case_and_domain() {
 	assert!(same_host("box.lan", "BOX"));
 	assert!(!same_host("box.lan", "box.home"));
 	assert!(!same_host("boxer", "box"));
+}
+
+/// A window whose shells run on a recorded daemon of this machine.
+#[cfg(desktop)]
+fn window() -> Session {
+	let mut s =
+		Session::new(crate::settings::Settings::default(), std::path::PathBuf::from("/tmp"), true);
+	let (client, _) = client::recording(wire::VERSION, None);
+	s.attach(client, Welcome {
+		ids: 1,
+		window: Some(String::new()),
+		..host_welcome(wire::VERSION, None)
+	});
+	s.set_wake(Wake::Noop);
+	s
+}
+
+/// Finishes dialing `host` over a recorded client, its daemon at protocol
+/// `level` keeping `layout` for this window: the client, and what it sends.
+#[cfg(desktop)]
+fn dialed(
+	s: &mut Session,
+	host: HostId,
+	level: u32,
+	layout: Option<String>,
+) -> (Client, Arc<Mutex<Vec<Request>>>) {
+	attempted(s, host, ConnectReason::Explicit, level, layout)
+}
+
+/// [`dialed`] for an attempt made for `reason`.
+#[cfg(desktop)]
+fn attempted(
+	s: &mut Session,
+	host: HostId,
+	reason: ConnectReason,
+	level: u32,
+	layout: Option<String>,
+) -> (Client, Arc<Mutex<Vec<Request>>>) {
+	let (client, sent) = client::recording(level, None);
+	let result = Ok((client.clone(), host_welcome(level, layout)));
+	s.daemon
+		.attempts
+		.tx
+		.send(Attempt::Finished { host, reason, result })
+		.expect("sent");
+	assert!(s.poll_attempts(), "the attempt landed");
+	(client, sent)
+}
+
+/// Whether `request` starts a program on the host or keeps a structure there.
+#[cfg(desktop)]
+fn starts(request: &Request) -> bool {
+	matches!(request, Request::Spawn(_) | Request::Layout(_) | Request::SwapLayout { .. })
+}
+
+/// A host dialed while another of its windows runs panes gets no session
+/// until one is wanted: nothing starts there, and nothing is published.
+#[test]
+#[cfg(desktop)]
+fn a_dialed_host_with_running_windows_asks_before_starting_a_session() {
+	let mut s = window();
+	let host = s.stage_host("me@desk").expect("a host");
+	let (client, sent) = dialed(&mut s, host, wire::VERSION, None);
+	s.publish();
+	client.hear(heard_windows(&["3"]));
+	s.poll();
+	s.publish();
+	assert!(s.host_spaces(host).is_empty());
+	assert_eq!(s.out.take_window_choice().map(|c| c.host), Some(host));
+	assert!(!sent.lock().iter().any(starts), "{:?}", sent.lock());
+
+	s.new_space_on(host, None);
+	assert_eq!(s.host_spaces(host).len(), 1);
+	s.publish();
+	assert!(
+		sent
+			.lock()
+			.iter()
+			.any(|r| matches!(r, Request::Layout(_) | Request::SwapLayout { .. }))
+	);
+}
+
+/// The names of `host`'s sessions in the window.
+#[cfg(desktop)]
+fn names(s: &Session, host: HostId) -> Vec<String> {
+	s.host_spaces(host)
+		.iter()
+		.map(|space| space.name.clone())
+		.collect()
+}
+
+/// With no other window running panes there is nothing to choose: the
+/// host's default session opens and shows.
+#[test]
+#[cfg(desktop)]
+fn a_dialed_host_with_nothing_running_opens_its_session() {
+	let mut s = window();
+	let host = s.stage_host("me@desk").expect("a host");
+	let (client, _) = dialed(&mut s, host, wire::VERSION, None);
+	client.hear(heard_windows(&[]));
+	s.poll();
+	assert_eq!(names(&s, host), [DEFAULT_SPACE]);
+	assert_eq!(s.current_host(), host);
+	assert!(!s.out.window_choice_waits());
+}
+
+/// A daemon too old to list its windows is not waited for.
+#[test]
+#[cfg(desktop)]
+fn a_host_that_cannot_list_its_windows_opens_a_session_at_once() {
+	let mut s = window();
+	let host = s.stage_host("me@desk").expect("a host");
+	let (_, sent) = dialed(&mut s, host, wire::ATTENTION_LEVEL - 1, None);
+	assert_eq!(names(&s, host), [DEFAULT_SPACE]);
+	assert!(
+		!sent
+			.lock()
+			.iter()
+			.any(|r| matches!(r, Request::Attention { .. }))
+	);
+}
+
+/// What the daemon kept for a window left on the start page: one session
+/// `work` with a chooser block, or with a terminal in its place, `locked` or
+/// noted.
+#[cfg(desktop)]
+fn start_page(chooser: bool, locked: bool, note: Option<&str>) -> String {
+	serde_json::json!({
+		"spaces": [{ "id": 1, "name": "work", "locked": locked, "note": note }],
+		"space": 1,
+		"tabs": [{
+			"id": 2, "space": 1, "name": null,
+			"root": { "Leaf": 3 }, "focus": 3, "zoomed": false,
+		}],
+		"active": 2,
+		"panes": [{ "id": 3, "cwd": "~", "command": null, "chooser": chooser }],
+	})
+	.to_string()
+}
+
+/// An unused start page the host kept for this window is no reason to show
+/// it over windows that run panes; it is the session a choice of a new one
+/// opens.
+#[test]
+#[cfg(desktop)]
+fn an_unused_start_page_waits_for_the_choice_and_is_the_new_session() {
+	let mut s = window();
+	let host = s.stage_host("me@desk").expect("a host");
+	let kept = start_page(true, false, None);
+	let (client, sent) = dialed(&mut s, host, wire::VERSION, Some(kept.clone()));
+	client.hear(heard_windows(&["3"]));
+	s.poll();
+	// Another client changed it meanwhile: still the user's choice.
+	client.hear(Reply::Layout { json: kept.replace("work", "renamed"), revision: 5 });
+	s.poll();
+	s.publish();
+	assert!(s.host_spaces(host).is_empty());
+	assert!(s.out.window_choice_waits());
+
+	s.choose_new_session(host);
+	assert_eq!(names(&s, host), ["renamed"]);
+	assert_eq!(s.current_host(), host);
+	assert!(!sent.lock().iter().any(|r| matches!(r, Request::Spawn(_))));
+
+	// The daemon refuses an edit made over an older revision than its own.
+	s.new_space_on(host, None);
+	s.publish();
+	let bases: Vec<u64> = sent
+		.lock()
+		.iter()
+		.filter_map(|r| match r {
+			Request::SwapLayout { base, .. } => Some(*base),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(bases, [5]);
+}
+
+#[test]
+#[cfg(desktop)]
+fn an_unused_start_page_shows_when_no_other_window_runs_panes() {
+	let mut s = window();
+	let host = s.stage_host("me@desk").expect("a host");
+	let (client, _) = dialed(&mut s, host, wire::VERSION, Some(start_page(true, false, None)));
+	client.hear(heard_windows(&[]));
+	s.poll();
+	assert_eq!(names(&s, host), ["work"]);
+}
+
+#[test]
+#[cfg(desktop)]
+fn a_kept_session_with_anything_in_it_shows_at_once() {
+	let second = r#""spaces":[{"id":9,"name":"work","locked":false,"note":null},"#;
+	for kept in [
+		start_page(true, true, None),
+		start_page(true, false, Some("note:1")),
+		start_page(false, false, None),
+		start_page(true, false, None).replace(r#""spaces":["#, second),
+	] {
+		let mut s = window();
+		let host = s.stage_host("me@desk").expect("a host");
+		let (client, _) = dialed(&mut s, host, wire::VERSION, Some(kept.clone()));
+		client.hear(heard_windows(&["3"]));
+		s.poll();
+		assert!(names(&s, host).iter().all(|name| name == "work"), "{kept}");
+		assert_eq!(s.current_host(), host, "{kept}");
+		assert!(!s.out.window_choice_waits(), "{kept}");
+	}
+}
+
+/// A host reconnecting behind a launch does not interrupt it; going to the
+/// host asks, whether it has listed its windows yet or not.
+#[test]
+#[cfg(desktop)]
+fn a_host_reconnecting_behind_a_launch_asks_only_once_the_user_goes_to_it() {
+	for visit_first in [false, true] {
+		let mut s = window();
+		let host = s
+			.register_host(parse("me@desk").expect("an address"), None, None)
+			.expect("a host");
+		let (client, _) = dialed(&mut s, host, wire::VERSION, None);
+		if !visit_first {
+			client.hear(heard_windows(&["3"]));
+			s.poll();
+			assert!(!s.out.window_choice_waits(), "it must not interrupt");
+		}
+		s.visit_host(host);
+		assert!(s.host_spaces(host).is_empty(), "{visit_first}");
+		client.hear(heard_windows(&["3"]));
+		s.poll();
+		assert!(s.host_spaces(host).is_empty(), "{visit_first}");
+		assert_eq!(s.out.take_window_choice().map(|c| c.host), Some(host), "{visit_first}");
+	}
+}
+
+/// A plugin works on the host it adds as soon as the call returns: that
+/// host's session opens without asking.
+#[test]
+#[cfg(desktop)]
+fn a_host_started_at_once_gets_its_session_without_asking() {
+	let mut s = window();
+	let host = s.stage_host("me@desk").expect("a host");
+	s.start_at_once(host);
+	let (client, _) = dialed(&mut s, host, wire::VERSION, None);
+	assert_eq!(names(&s, host), [DEFAULT_SPACE]);
+	client.hear(heard_windows(&["3"]));
+	s.poll();
+	assert!(!s.out.window_choice_waits());
+
+	// So does an attached one, with no session here, whose link is down.
+	let mut s = window();
+	let (host, _client) = down_host(&mut s);
+	s.start_at_once(host);
+	assert_eq!(s.host_spaces(host).len(), 1);
+}
+
+/// A window the user just named shows whatever it runs: they have chosen,
+/// so nothing is asked.
+#[test]
+#[cfg(desktop)]
+fn a_window_the_user_just_picked_shows_without_asking() {
+	for reason in [ConnectReason::SwitchWindow, ConnectReason::AttachWindow] {
+		for kept in [None, Some(start_page(true, false, None))] {
+			let mut s = window();
+			let host = s.stage_host("me@desk").expect("a host");
+			let (client, _) = attempted(&mut s, host, reason, wire::VERSION, kept.clone());
+			client.hear(heard_windows(&["3"]));
+			s.poll();
+			assert_eq!(s.host_spaces(host).len(), 1, "{kept:?}");
+			assert_eq!(s.current_host(), host, "{kept:?}");
+		}
+	}
+}
+
+/// What a host was to open as it attached ends with the attach: a plugin's
+/// host that kept a session asks like any other once the user comes back.
+#[test]
+#[cfg(desktop)]
+fn a_host_started_at_once_asks_when_the_user_comes_back() {
+	let mut s = window();
+	let host = s.stage_host("me@desk").expect("a host");
+	s.start_at_once(host);
+	let (client, _) = dialed(&mut s, host, wire::VERSION, Some(start_page(false, false, None)));
+	s.switch_host(LOCAL);
+	let here = s.host_spaces(host)[0].id;
+	s.close_space(here);
+	s.visit_host(host);
+	client.hear(heard_windows(&["3"]));
+	s.poll();
+	assert!(s.host_spaces(host).is_empty());
+	assert!(s.out.window_choice_waits());
+}
+
+/// Going to a host still to list its windows, then hearing nothing runs
+/// elsewhere, shows the session it opens.
+#[test]
+#[cfg(desktop)]
+fn going_to_a_host_before_it_lists_its_windows_shows_its_session() {
+	for kept in [None, Some(start_page(true, false, None))] {
+		let mut s = window();
+		let host = s
+			.register_host(parse("me@desk").expect("an address"), None, None)
+			.expect("a host");
+		let (client, _) = dialed(&mut s, host, wire::VERSION, kept.clone());
+		s.visit_host(host);
+		client.hear(heard_windows(&[]));
+		s.poll();
+		assert_eq!(s.current_host(), host, "{kept:?}");
+	}
+}
+
+/// Going to a host Tern still connects to starts nothing there: it asks, or
+/// opens its session, once the host is attached.
+#[test]
+#[cfg(desktop)]
+fn going_to_a_host_before_it_connects_starts_nothing_there() {
+	for elsewhere in [true, false] {
+		let mut s = window();
+		let host = s
+			.register_host(parse("me@desk").expect("an address"), None, None)
+			.expect("a host");
+		s.visit_host(host);
+		assert!(s.host_spaces(host).is_empty(), "{elsewhere}");
+		let (client, sent) = dialed(&mut s, host, wire::VERSION, None);
+		client.hear(heard_windows(if elsewhere { &["3"] } else { &[] }));
+		s.poll();
+		s.publish();
+		if elsewhere {
+			assert!(s.host_spaces(host).is_empty());
+			assert!(s.out.window_choice_waits());
+			assert!(!sent.lock().iter().any(starts), "{:?}", sent.lock());
+		} else {
+			assert_eq!(names(&s, host), [DEFAULT_SPACE]);
+			assert_eq!(s.current_host(), host);
+		}
+	}
+}
+
+/// An attached host with no session here, the question it asked already
+/// taken, whose link then went down.
+#[cfg(desktop)]
+fn down_host(s: &mut Session) -> (HostId, Client) {
+	let host = s.stage_host("me@desk").expect("a host");
+	let (client, _) = dialed(s, host, wire::VERSION, None);
+	client.hear(heard_windows(&["3"]));
+	s.poll();
+	assert!(s.out.take_window_choice().is_some());
+	s.set_host_state(host, HostState::Reconnecting { attempt: 1, error: String::new() });
+	(host, client)
+}
+
+/// Longer than the window waits for a host.
+#[cfg(desktop)]
+const TOO_LONG: Duration = VISIT_WAIT.saturating_add(Duration::from_secs(1));
+
+/// Going to a host whose link is down starts nothing there either: it asks
+/// once the list comes with the link.
+#[test]
+#[cfg(desktop)]
+fn going_to_a_host_whose_link_is_down_asks_once_it_is_back() {
+	let mut s = window();
+	let (host, client) = down_host(&mut s);
+	s.visit_host(host);
+	assert!(s.host_spaces(host).is_empty());
+	client.hear(heard_windows(&["3"]));
+	s.poll();
+	assert_eq!(s.out.take_window_choice().map(|c| c.host), Some(host));
+}
+
+/// A list that comes more than a minute after the user went to the host
+/// takes them nowhere; going there again does.
+#[test]
+#[cfg(desktop)]
+fn a_host_that_answers_late_interrupts_nobody() {
+	for elsewhere in [true, false] {
+		let mut s = window();
+		let (host, client) = down_host(&mut s);
+		s.visit_host(host);
+		visited_ago(&mut s, TOO_LONG);
+		let windows: &[&str] = if elsewhere { &["3"] } else { &[] };
+		client.hear(heard_windows(windows));
+		s.poll();
+		assert!(!s.out.window_choice_waits(), "{elsewhere}");
+		assert!(s.host_spaces(host).is_empty(), "{elsewhere}");
+
+		s.visit_host(host);
+		client.hear(heard_windows(windows));
+		s.poll();
+		assert_eq!(s.out.window_choice_waits(), elsewhere);
+		assert_eq!(s.host_spaces(host).len(), usize::from(!elsewhere), "{elsewhere}");
+	}
+}
+
+/// A launch's connection that fails is silent, unless the user went to the
+/// host meanwhile.
+#[test]
+#[cfg(desktop)]
+fn a_host_the_user_went_to_says_when_its_launch_connection_fails() {
+	let mut s = window();
+	let host = s
+		.register_host(parse("me@desk").expect("an address"), None, None)
+		.expect("a host");
+	s.visit_host(host);
+	s.out.toasts.clear();
+	let result = Err(ConnectError::Unreachable(remote::Unreachable {
+		ways:    Vec::new(),
+		timeout: Some(Duration::from_secs(10)),
+		why:     String::from("timed out"),
+	}));
+	s.daemon
+		.attempts
+		.tx
+		.send(Attempt::Finished { host, reason: ConnectReason::Restore, result })
+		.expect("sent");
+	assert!(s.poll_attempts(), "the attempt landed");
+	assert!(!s.out.toasts.is_empty());
+}
+
+/// A session that came to this window's own there while the link was down
+/// is what the user went there for: it shows, and the host's list, which
+/// may come with it, asks nothing.
+#[test]
+#[cfg(desktop)]
+fn going_to_a_host_whose_window_gained_a_session_shows_it() {
+	for listed in [false, true] {
+		let mut s = window();
+		let (host, client) = down_host(&mut s);
+		s.visit_host(host);
+		// The link is back: the window's structure there, then what runs.
+		client.hear(Reply::Layout { json: start_page(false, false, None), revision: 1 });
+		if listed {
+			client.hear(heard_windows(&["3"]));
+		}
+		s.poll();
+		s.publish();
+		assert_eq!(names(&s, host), ["work"], "{listed}");
+		assert_eq!(s.current_host(), host, "{listed}");
+		assert!(!s.out.window_choice_waits(), "{listed}");
+	}
+}
+
+/// The window waits for the last host the user went to: once they go
+/// anywhere else, the one before takes them nowhere and asks nothing.
+#[test]
+#[cfg(desktop)]
+fn going_elsewhere_ends_the_wait_for_a_host() {
+	type Goes = fn(&mut Session, HostId);
+	let goes: [(&str, Goes); 4] = [
+		("to this machine", |s, _| s.visit_host(LOCAL)),
+		("to another host", |s, other| s.visit_host(other)),
+		("to a window of it", |s, other| s.show_host_window(other, String::from("3"))),
+		("to one they add", |s, _| {
+			s.stage_host("me@new.invalid").expect("a host");
+		}),
+	];
+	for (went, go) in goes {
+		for elsewhere in [true, false] {
+			let mut s = window();
+			let mut add = |address| {
+				s.register_host(parse(address).expect("an address"), None, None)
+					.expect("a host")
+			};
+			// A window of it is dialed, so at a name that never resolves.
+			let (host, other) = (add("me@desk"), add("me@box.invalid"));
+			s.visit_host(host);
+			go(&mut s, other);
+			let (client, _) = dialed(&mut s, host, wire::VERSION, None);
+			client.hear(heard_windows(if elsewhere { &["3"] } else { &[] }));
+			s.poll();
+			assert_ne!(s.current_host(), host, "{went}");
+			assert!(!s.out.window_choice_waits(), "{went}");
+		}
+	}
+}
+
+/// The minute holds for a host that was not attached when the user went to
+/// it too: what comes later joins behind, and nothing is asked.
+#[test]
+#[cfg(desktop)]
+fn a_host_that_attaches_late_interrupts_nobody() {
+	for kept in [Some(start_page(false, false, None)), None] {
+		let mut s = window();
+		let host = s
+			.register_host(parse("me@desk").expect("an address"), None, None)
+			.expect("a host");
+		s.visit_host(host);
+		visited_ago(&mut s, TOO_LONG);
+		let (client, _) = dialed(&mut s, host, wire::VERSION, kept.clone());
+		client.hear(heard_windows(&["3"]));
+		s.poll();
+		assert_ne!(s.current_host(), host, "{kept:?}");
+		assert!(!s.out.window_choice_waits(), "{kept:?}");
+		assert_eq!(s.host_spaces(host).len(), usize::from(kept.is_some()), "{kept:?}");
+	}
+}
+
+/// A visit whose connection failed leaves nothing behind: a later Retry
+/// connects without going there.
+#[test]
+#[cfg(desktop)]
+fn a_failed_visit_leaves_nothing_behind() {
+	for kept in [Some(start_page(false, false, None)), None] {
+		let mut s = window();
+		let host = s
+			.register_host(parse("me@desk").expect("an address"), None, None)
+			.expect("a host");
+		s.visit_host(host);
+		let result = Err(ConnectError::Unreachable(remote::Unreachable {
+			ways:    Vec::new(),
+			timeout: Some(Duration::from_secs(10)),
+			why:     String::from("timed out"),
+		}));
+		s.daemon
+			.attempts
+			.tx
+			.send(Attempt::Finished { host, reason: ConnectReason::Explicit, result })
+			.expect("sent");
+		assert!(s.poll_attempts(), "the attempt landed");
+		let (client, _) = dialed(&mut s, host, wire::VERSION, kept.clone());
+		client.hear(heard_windows(&["3"]));
+		s.poll();
+		assert_ne!(s.current_host(), host, "{kept:?}");
+		assert!(!s.out.window_choice_waits(), "{kept:?}");
+	}
 }

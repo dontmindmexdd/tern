@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+- Going to a remote host no longer leaves an empty session there: Tern asks which of its running windows to show
+
 ## 1.0.2
 
 ### Breaking Changes

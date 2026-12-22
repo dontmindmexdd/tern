@@ -42,11 +42,21 @@ impl Session {
 	/// for and notices exits; says what changed.
 	pub fn poll(&mut self) -> Polled {
 		let _span = tracing::trace_span!("session_poll", panes = self.panes.len()).entered();
+		// Read first: a layout that came before a host's list is in by the time
+		// the list counts.
 		#[cfg(native)]
-		let daemon_changed =
-			self.poll_attempts() | self.apply_daemon() | self.poll_plugins() | self.poll_prompts();
+		let listed = self.listed_windows();
+		#[cfg(native)]
+		let daemon_changed = self.poll_attempts()
+			| self.apply_daemon()
+			| self.poll_choosing(listed)
+			| self.poll_plugins()
+			| self.poll_prompts();
 		#[cfg(wasm)]
 		let daemon_changed = self.apply_daemon() | self.poll_prompts();
+		// A host's link may drop before it says what the launch waits for.
+		#[cfg(native)]
+		self.settle_remote_first();
 		self.flush_canvas();
 		let heard = self.plugin.events.len();
 		// A window out of sight shows none of its panes: frames stop, so

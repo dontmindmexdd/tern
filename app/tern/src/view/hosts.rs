@@ -25,12 +25,12 @@
 //!   act as. The first connection stops on the host key's fingerprint for the
 //!   user to compare and trust (the pin is kept; a changed key later is
 //!   refused); an endpoint id is the key, so it connects straight away. Once
-//!   attached the dialog closes on the host's sessions (offering the host's
-//!   running windows when it kept none for this one:
-//!   [`super::picker::offer_host_windows`]). Hosts in `~/.ssh/config` not added
-//!   yet are listed too: one of them, or a host a plain connect could not reach
-//!   or log in to, is set up over SSH in place (`setup`: Tern installed, its
-//!   service started, the key pinned).
+//!   attached the dialog closes on the host's sessions; a host with nothing of
+//!   this window's running there, but other windows that do, first asks which
+//!   of them to show ([`super::picker::ask_host_window`]). Hosts in
+//!   `~/.ssh/config` not added yet are listed too: one of them, or a host a
+//!   plain connect could not reach or log in to, is set up over SSH in place
+//!   (`setup`: Tern installed, its service started, the key pinned).
 //! - **The palette's Hosts scope** ([`Pick`]): Switch host (⌃⌘H; a remote
 //!   host's row there also has a Disconnect button, `palette::host_buttons`),
 //!   New session on host, Disconnect from host, Forget saved host (those saved
@@ -731,7 +731,7 @@ fn wire_popover_actions(ui: &mut Document, card: NodeId) {
 			},
 			PopoverAction::ShowHost(id) => {
 				close_popover(app);
-				app.session.switch_host(id);
+				app.session.visit_host(id);
 				app.render();
 			},
 			PopoverAction::SwitchHost => {
@@ -1016,12 +1016,12 @@ pub fn open_pick(app: &mut Tern, pick: Pick) {
 
 /// Runs the palette's pick on host `id`.
 ///
-/// Switching to a host that failed to connect and has no session in the
-/// window connects to it again (its sessions show once it attaches): its row
-/// is the way back to a host whose first connection failed, which has no
-/// session to open its host menu (and Retry) from.
+/// On a phone, switching to a host that failed to connect and has no session
+/// in the window connects to it again (its sessions show once it attaches):
+/// its row is the way back to a host whose first connection failed, which has
+/// no session to open its host menu (and Retry) from.
 pub fn pick(app: &mut Tern, id: HostId) {
-	#[cfg(native)]
+	#[cfg(not(hosts))]
 	if app.hosts.pick == Pick::Switch
 		&& app
 			.session
@@ -1034,7 +1034,7 @@ pub fn pick(app: &mut Tern, id: HostId) {
 		return;
 	}
 	match app.hosts.pick {
-		Pick::Switch => app.session.switch_host(id),
+		Pick::Switch => app.session.visit_host(id),
 		Pick::NewSession => {
 			app.session.new_space_on(id, None);
 		},
@@ -2182,6 +2182,12 @@ fn sync_dialog(app: &mut Tern) {
 		&& host.link.state == HostState::Connected
 	{
 		let message = tr!("stage.hosts.connected_to", name = host.name.as_str());
+		// None yet while the host is asked what its windows run.
+		let sub = if app.session.host_spaces(host.id).is_empty() {
+			Cow::Borrowed("")
+		} else {
+			tr!("stage.hosts.its_sessions_are_in_the_tab_list")
+		};
 		#[cfg(desktop)]
 		setup::cancel(app);
 		app.hosts.dialog.pending = None;
@@ -2192,18 +2198,8 @@ fn sync_dialog(app: &mut Tern) {
 			super::touch::haptic(app, super::touch::Haptic::Success);
 		}
 		close_shown(app);
-		stencil_kit::toast(
-			&mut app.ui,
-			&message,
-			&tr!("stage.hosts.its_sessions_are_in_the_tab_list"),
-		);
+		stencil_kit::toast(&mut app.ui, &message, &sub);
 		super::stage::focus_grid(app);
-		// Connecting opened a new session there: its running ones may be
-		// what the user came for.
-		#[cfg(native)]
-		if let Some(id) = pending {
-			super::picker::offer_host_windows(app, id);
-		}
 		return;
 	}
 
