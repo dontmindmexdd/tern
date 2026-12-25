@@ -801,6 +801,36 @@ struct ClipboardParts<'a> {
 	custom:     Vec<(String, Vec<u8>)>,
 }
 
+/// Filters a `text/uri-list` payload, dropping comments, control characters,
+/// and `file:` URIs so web pages cannot expose local filesystem paths.
+fn sanitize_uri_list(bytes: &[u8]) -> Option<Vec<u8>> {
+	let text = std::str::from_utf8(bytes)
+		.ok()?
+		.trim_start_matches('\u{feff}')
+		.trim_end_matches('\0');
+	let kept: Vec<&str> = text
+		.lines()
+		.map(str::trim)
+		.filter(|line| {
+			!line.is_empty()
+				&& !line.starts_with('#')
+				&& !line
+					.chars()
+					.any(|c| c.is_control() || matches!(c, '\u{feff}' | '\u{2028}' | '\u{2029}'))
+				&& !line
+					.as_bytes()
+					.get(..5)
+					.is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"))
+		})
+		.collect();
+	if kept.is_empty() {
+		return None;
+	}
+	let mut out = kept.join("\r\n");
+	out.push_str("\r\n");
+	Some(out.into_bytes())
+}
+
 /// Builds [`ClipboardData`] from raw WPE clipboard flavors, returning `None`
 /// when no supported flavor is present (while preserving explicit empty text).
 fn clipboard_data_from_parts(parts: ClipboardParts<'_>) -> Option<ClipboardData> {
@@ -815,7 +845,20 @@ fn clipboard_data_from_parts(parts: ClipboardParts<'_>) -> Option<ClipboardData>
 		.or_else(|| utf8(parts.plain_utf8))
 		.or_else(|| utf8(parts.plain));
 	let html = utf8(parts.html).or_else(|| utf8(parts.html_utf8));
-	let data = ClipboardData { text, html, custom: parts.custom, ..ClipboardData::default() };
+	let custom = parts
+		.custom
+		.into_iter()
+		.filter_map(|(mime, bytes)| {
+			if mime == stencil_filetype::mime::TEXT_URI_LIST {
+				sanitize_uri_list(&bytes).map(|filtered| (mime, filtered))
+			} else if bytes.is_empty() {
+				None
+			} else {
+				Some((mime, bytes))
+			}
+		})
+		.collect();
+	let data = ClipboardData { text, html, custom, ..ClipboardData::default() };
 	(!data.is_empty()).then_some(data)
 }
 
@@ -875,14 +918,14 @@ fn dispatch_local_write(is_local: bool, read: impl FnOnce() -> Option<ClipboardD
 	if !is_local || STAGING_PASTE.with(Cell::get) {
 		return;
 	}
-	let Some(data) = read() else {
-		return;
-	};
 	CLIPBOARD_WRITE.with(|slot| {
 		let Ok(slot) = slot.try_borrow() else {
 			return;
 		};
 		let Some(write) = slot.as_ref() else {
+			return;
+		};
+		let Some(data) = read() else {
 			return;
 		};
 		tracing::debug!(
@@ -1450,7 +1493,10 @@ mod tests {
 			custom: vec![
 				(String::from(stencil_filetype::mime::IMAGE_PNG), vec![1, 2, 3]),
 				(String::from(stencil_filetype::mime::IMAGE_SVG_XML), b"<svg/>".to_vec()),
-				(String::from(stencil_filetype::mime::TEXT_URI_LIST), b"file:///tmp/a\r\n".to_vec()),
+				(
+					String::from(stencil_filetype::mime::TEXT_URI_LIST),
+					b"https://example.com/a\r\n".to_vec(),
+				),
 			],
 			..ClipboardParts::default()
 		})
@@ -1461,6 +1507,64 @@ mod tests {
 		assert_eq!(data.custom[0].0, stencil_filetype::mime::IMAGE_PNG);
 		assert_eq!(data.custom[1].0, stencil_filetype::mime::IMAGE_SVG_XML);
 		assert_eq!(data.custom[2].0, stencil_filetype::mime::TEXT_URI_LIST);
+		assert_eq!(data.custom[2].1, b"https://example.com/a\r\n");
+	}
+
+	#[test]
+	fn uri_list_drops_file_entries_and_omits_flavor_when_none_remain() {
+		use stencil_filetype::mime::TEXT_URI_LIST;
+
+		let only_file = clipboard_data_from_parts(ClipboardParts {
+			custom: vec![(String::from(TEXT_URI_LIST), b"file:///tmp/a\r\n".to_vec())],
+			..ClipboardParts::default()
+		});
+		assert!(only_file.is_none());
+
+		let comment_and_file_cases = clipboard_data_from_parts(ClipboardParts {
+			text: Some(String::from("keep")),
+			custom: vec![(
+				String::from(TEXT_URI_LIST),
+				b"# comment\r\nFILE://localhost/etc/hosts\r\nfile:/etc/passwd\r\n".to_vec(),
+			)],
+			..ClipboardParts::default()
+		})
+		.expect("text remains after dropping file URIs");
+		assert_eq!(comment_and_file_cases.text.as_deref(), Some("keep"));
+		assert!(comment_and_file_cases.custom.is_empty());
+
+		let mixed = clipboard_data_from_parts(ClipboardParts {
+			custom: vec![(
+				String::from(TEXT_URI_LIST),
+				b"file:///home/u/.ssh/id_rsa\r\nhttps://example.com/a\r\nmailto:hi@example.com\r\n"
+					.to_vec(),
+			)],
+			..ClipboardParts::default()
+		})
+		.expect("non-file URIs remain");
+		assert_eq!(mixed.custom, vec![(
+			String::from(TEXT_URI_LIST),
+			b"https://example.com/a\r\nmailto:hi@example.com\r\n".to_vec(),
+		)]);
+
+		let invalid_utf8 = clipboard_data_from_parts(ClipboardParts {
+			text: Some(String::from("keep")),
+			custom: vec![(String::from(TEXT_URI_LIST), vec![0xff, 0xfe])],
+			..ClipboardParts::default()
+		})
+		.expect("text remains after dropping invalid utf-8 uri-list");
+		assert_eq!(invalid_utf8.text.as_deref(), Some("keep"));
+		assert!(invalid_utf8.custom.is_empty());
+
+		let bom_and_unicode_breaks = clipboard_data_from_parts(ClipboardParts {
+			custom: vec![(
+				String::from(TEXT_URI_LIST),
+				"\u{feff}file:///home/u/.ssh/id_rsa\r\nhttps://example.com\u{2028}file:///etc/passwd\r\nhttps://example.com\u{0085}file:///etc/hosts\r\n"
+					.as_bytes()
+					.to_vec(),
+			)],
+			..ClipboardParts::default()
+		});
+		assert!(bom_and_unicode_breaks.is_none());
 	}
 
 	#[test]
@@ -1511,6 +1615,11 @@ mod tests {
 
 	#[test]
 	fn staging_guard_suppresses_write_forwarding_and_restores_on_unwind() {
+		CLIPBOARD_WRITE.with(|slot| {
+			*slot.borrow_mut() = None;
+		});
+		dispatch_local_write(true, || panic!("missing clipboard sink must not read content"));
+
 		let seen = std::rc::Rc::new(RefCell::new(Vec::<Option<String>>::new()));
 		let out = std::rc::Rc::clone(&seen);
 		CLIPBOARD_WRITE.with(|slot| {
@@ -1542,5 +1651,6 @@ mod tests {
 		CLIPBOARD_WRITE.with(|slot| {
 			*slot.borrow_mut() = None;
 		});
+		dispatch_local_write(true, || panic!("missing clipboard sink must not read content"));
 	}
 }

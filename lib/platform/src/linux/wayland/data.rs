@@ -157,17 +157,13 @@ impl Data {
 			old.destroy();
 		}
 		if data.is_empty() {
-			self.own_current.set(false);
-			tracing::debug!(serial = wl.seat.serial.get(), "wayland clipboard cleared");
 			device.set_selection(None, wl.seat.serial.get());
 			return;
 		}
 		let payload = Arc::new(Payload::clipboard(data));
 		let source = offer_source(manager, &wl.qh, &payload);
 		source.offer(owner_mime());
-		let serial = wl.seat.serial.get();
-		tracing::debug!(serial, types = ?payload.offered_types(), "wayland clipboard selection set");
-		device.set_selection(Some(&source), serial);
+		device.set_selection(Some(&source), wl.seat.serial.get());
 		*self.own.borrow_mut() = Some((source, payload));
 		self.own_current.set(true);
 	}
@@ -825,15 +821,7 @@ impl Dispatch<WlDataSource, Arc<Payload>> for State {
 					data.end_drag(shared, None);
 					return;
 				}
-				if data
-					.own
-					.borrow_mut()
-					.take_if(|(s, _)| s == source)
-					.is_some()
-				{
-					data.own_current.set(false);
-					tracing::debug!("wayland clipboard source cancelled");
-				}
+				data.own.borrow_mut().take_if(|(s, _)| s == source);
 				source.destroy();
 			},
 			_ => {},
